@@ -2,7 +2,7 @@
 
 **An AI assistant for Microsoft 365 admins.** Describe a task in plain English and get a production-quality PowerShell script for Teams, Exchange Online, Entra ID or SharePoint. Every script goes through a built-in **safety scanner** before you run it.
 
-![tests](https://img.shields.io/badge/tests-30%20passing-brightgreen) ![python](https://img.shields.io/badge/python-3.9%2B-blue) ![dependencies](https://img.shields.io/badge/dependencies-none-lightgrey) ![license](https://img.shields.io/badge/license-MIT-green)
+![tests](https://img.shields.io/badge/tests-62%20passing-brightgreen) ![python](https://img.shields.io/badge/python-3.9%2B-blue) ![dependencies](https://img.shields.io/badge/dependencies-none-lightgrey) ![license](https://img.shields.io/badge/license-MIT-green)
 
 ```text
 $ m365ai generate "Find Teams users who are voice-enabled but have no phone number, export to CSV"
@@ -98,7 +98,7 @@ Optional settings: `M365AI_PROVIDER` (`anthropic`, `openai`, `azure`) and `M365A
 ## Use it as a CI gate
 
 ```yaml
-- run: pip install m365-powershell-ai  # or pip install -e .
+- run: pip install git+https://github.com/umairrishi/m365-powershell-ai.git
 - run: m365ai check scripts/*.ps1 --fail-on high
 ```
 
@@ -109,10 +109,11 @@ Optional settings: `M365AI_PROVIDER` (`anthropic`, `openai`, `azure`) and `M365A
 | M365-001 | High | Deleting users, groups, Teams, mailboxes, sites |
 | M365-002 | High | Compliance search purge |
 | M365-003 | High | `Search-Mailbox -DeleteContent` |
-| M365-004 | High | Tenant-wide changes (federation, org config, SharePoint tenant, authorization policy) |
-| M365-005 | High | Unfiltered bulk pipelines (`-ResultSize Unlimited \| Set-...`) |
+| M365-004 | High | Tenant-wide changes (federation, org config, SharePoint tenant, authorization policy, Teams `Global` policies) |
+| M365-005 | High | Unfiltered bulk changes in pipelines and `foreach` loops (`Get-CsOnlineUser \| Grant-...`). Medium when the loop has an `if` condition |
 | M365-006 | Medium | Other Remove / Disable / Revoke cmdlets |
 | M365-007 | Medium | `-Confirm:$false` |
+| M365-008 | Medium | Disabling accounts (`AccountEnabled = $false`) |
 | SEC-001/002 | High | Plain-text passwords and secrets |
 | SEC-003/004 | High | `Invoke-Expression`, download-and-run |
 | SEC-005 | Medium | Mailbox forwarding (exfiltration risk) |
