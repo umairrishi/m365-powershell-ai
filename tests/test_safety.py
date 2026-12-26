@@ -86,3 +86,71 @@ def test_at_or_above():
     assert report.risk == "medium"
     assert report.at_or_above("medium")
     assert not report.at_or_above("high")
+
+
+# --- Bulk changes (M365-005) ------------------------------------------------
+
+def bulk(script: str) -> list:
+    return [f for f in scan(script).findings if f.rule_id == "M365-005"]
+
+
+@pytest.mark.parametrize("script", [
+    "Get-CsOnlineUser | Grant-CsTeamsMeetingPolicy -PolicyName Restricted",
+    "Get-CsOnlineUser | ForEach-Object { Grant-CsTeamsMeetingPolicy -Identity $_.UserPrincipalName -PolicyName X }",
+    "Get-CsOnlineUser | ForEach-Object {\n  $upn = $_.UserPrincipalName\n  Grant-CsTeamsCallingPolicy -Identity $upn -PolicyName X\n}",
+    "Get-MgUser -All | ForEach-Object { Update-MgUser -UserId $_.Id -AccountEnabled:$false }",
+    "$users = Get-MgUser -All\nforeach ($u in $users) {\n  Update-MgUser -UserId $u.Id -AccountEnabled:$false\n}",
+    "$users = Get-MgUser -All\nforeach ($u in $users)\n{\n  Update-MgUser -UserId $u.Id -Department X\n}",
+    "foreach ($t in (Get-Team)) { Set-Team -GroupId $t.GroupId -AllowGuestCreateUpdateChannels $true }",
+    "$teams = Get-Team\n$teams | ForEach-Object { Add-TeamUser -GroupId $_.GroupId -User x@contoso.com }",
+    "Get-Mailbox | Set-Mailbox -AuditEnabled $true",
+    "Get-Mailbox -ResultSize Unlimited |\n  Set-Mailbox -AuditEnabled $true",
+])
+def test_unfiltered_bulk_changes_are_high_risk(script):
+    found = bulk(script)
+    assert len(found) == 1 and found[0].severity == "high"
+
+
+@pytest.mark.parametrize("script", [
+    "Get-CsOnlineUser -Identity jdoe | Grant-CsTeamsMeetingPolicy -PolicyName X",
+    "Get-CsOnlineUser -Filter \"Department -eq 'Sales'\" | Grant-CsTeamsMeetingPolicy -PolicyName X",
+    "Get-CsOnlineUser | Where-Object { $_.Department -eq 'Sales' } | Grant-CsTeamsMeetingPolicy -PolicyName X",
+    "$u = Get-MgUser -All | Where-Object Department -eq 'Sales'\nforeach ($x in $u) { Update-MgUser -UserId $x.Id -City Y }",
+    "$u = Get-MgUser -All\n$u = Get-MgUser -Filter \"city eq 'Peoria'\"\nforeach ($x in $u) { Update-MgUser -UserId $x.Id -City Y }",
+    "Get-Mailbox jdoe | Set-Mailbox -CustomAttribute1 X",
+    "Get-Team | Export-Csv teams.csv",
+    "Get-MgUser -All | ForEach-Object { Add-Content log.txt $_.Id }",
+    "foreach ($u in $users) { Update-MgUser -UserId $u.Id -City Y }",
+    "Get-MgUser -All | Select-Object -First 5 | Update-MgUser -City Y",
+])
+def test_targeted_or_read_only_scripts_are_not_bulk(script):
+    assert bulk(script) == []
+
+
+def test_conditional_loop_is_medium():
+    script = "$u = Get-MgUser -All\nforeach ($x in $u) {\n  if ($x.City -eq 'Y') {\n    Update-MgUser -UserId $x.Id -City Z\n  }\n}"
+    assert [f.severity for f in bulk(script)] == ["medium"]
+
+
+def test_bulk_finding_points_at_the_changing_line():
+    script = "$users = Get-MgUser -All\nforeach ($u in $users) {\n  Update-MgUser -UserId $u.Id -City Y\n}"
+    assert bulk(script)[0].line == 3
+
+
+@pytest.mark.parametrize("line, rule", [
+    ("Update-MgUser -UserId x -AccountEnabled:$false", "M365-008"),
+    ("Update-MgUser -UserId x -BodyParameter @{ AccountEnabled = $false }", "M365-008"),
+    ("Set-CsTeamsMeetingPolicy -Identity Global -AllowCloudRecording $false", "M365-004"),
+    ("Grant-CsTeamsMeetingPolicy -Global -PolicyName X", "M365-004"),
+])
+def test_teams_global_and_account_rules(line, rule):
+    assert rule in rule_ids(line)
+
+
+def test_named_policy_is_not_tenant_wide():
+    assert "M365-004" not in rule_ids("Set-CsTeamsMeetingPolicy -Identity Sales -AllowCloudRecording $false")
+
+
+def test_printed_text_is_not_scanned_but_subexpressions_are():
+    assert scan('Write-Host "Do not run Remove-Team here"').findings == []
+    assert "M365-001" in rule_ids('Write-Host "$(Remove-Team -GroupId $g)"')

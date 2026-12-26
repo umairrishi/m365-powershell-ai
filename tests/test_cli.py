@@ -1,7 +1,9 @@
 import json
 from pathlib import Path
 
-from m365ai import cli
+import pytest
+
+from m365ai import cli, providers
 from m365ai.providers import Provider
 
 EXAMPLES = Path(__file__).resolve().parent.parent / "examples"
@@ -76,3 +78,32 @@ def test_no_provider_configured(monkeypatch, capsys):
         monkeypatch.delenv(var, raising=False)
     assert cli.main(["generate", "anything"]) == 1
     assert "No AI provider configured" in capsys.readouterr().err
+
+
+def test_check_expands_wildcards(tmp_path, capsys):
+    (tmp_path / "a.ps1").write_text("Get-Team")
+    (tmp_path / "b.ps1").write_text("Remove-Team -GroupId $g")
+    assert cli.main(["check", str(tmp_path / "*.ps1"), "--fail-on", "high"]) == 2
+    printed = capsys.readouterr().out
+    assert "a.ps1" in printed and "b.ps1" in printed
+
+
+def test_check_reads_utf16_files_from_windows_powershell(tmp_path):
+    script = tmp_path / "s.ps1"
+    script.write_bytes("Remove-Team -GroupId $g".encode("utf-16"))
+    assert cli.main(["check", str(script), "--fail-on", "high"]) == 2
+
+
+@pytest.mark.parametrize("name, reply", [
+    ("anthropic", {"stop_reason": "max_tokens", "content": [{"text": "```powershell\nGet-"}]}),
+    ("openai", {"choices": [{"finish_reason": "length", "message": {"content": "```powershell\nGet-"}}]}),
+])
+def test_cut_off_reply_is_refused(name, reply, tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "test")
+    monkeypatch.setenv("OPENAI_API_KEY", "test")
+    monkeypatch.setenv("OPENAI_MODEL", "test")
+    monkeypatch.setattr(providers, "_post_json", lambda *a, **k: reply)
+    out = tmp_path / "script.ps1"
+    assert cli.main(["generate", "x", "--provider", name, "-o", str(out)]) == 1
+    assert "cut off" in capsys.readouterr().err
+    assert not out.exists()
