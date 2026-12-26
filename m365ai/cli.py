@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import argparse
+import glob
 import json
 import os
 import re
@@ -74,7 +75,27 @@ def _read_script(path: str) -> str:
     p = Path(path)
     if not p.is_file():
         raise FileNotFoundError(f"File not found: {path}")
-    return p.read_text(encoding="utf-8-sig")
+    return _decode(p.read_bytes())
+
+
+def _decode(data: bytes) -> str:
+    """Decode a script. Windows PowerShell saves UTF-16 when you use > or Out-File."""
+    if data.startswith((b"\xff\xfe", b"\xfe\xff")):
+        return data.decode("utf-16")
+    try:
+        return data.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        return data.decode("cp1252", errors="replace")
+
+
+def _expand(paths: list[str]) -> list[str]:
+    """Expand wildcards, because PowerShell and cmd pass *.ps1 through as is."""
+    out: list[str] = []
+    for path in paths:
+        is_pattern = path != "-" and not Path(path).exists() and any(c in path for c in "*?[")
+        matches = sorted(glob.glob(path)) if is_pattern else []
+        out.extend(matches or [path])
+    return out
 
 
 # --- Commands --------------------------------------------------------------
@@ -101,7 +122,7 @@ def cmd_generate(args) -> int:
 def cmd_check(args) -> int:
     exit_code = 0
     results = {}
-    for path in args.files:
+    for path in _expand(args.files):
         report = scan(_read_script(path))
         results[path] = report
         if args.fail_on and report.at_or_above(args.fail_on):

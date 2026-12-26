@@ -89,13 +89,13 @@ RULES: list[Rule] = [
        "Permanently deletes mailbox content.",
        "Search-Mailbox is retired. Use a compliance search, and review the hits before purging."),
     _r("M365-004", "high",
-       r"\b(Set-CsTenantFederationConfiguration|Set-OrganizationConfig|Set-CsTeamsClientConfiguration|Set-SPOTenant|Update-MgPolicyAuthorizationPolicy|Set-CsExternalAccessPolicy\s+-Identity\s+Global)\b",
+       r"\b(Set-CsTenantFederationConfiguration|Set-OrganizationConfig|Set-CsTeamsClientConfiguration|Set-SPOTenant|Update-MgPolicyAuthorizationPolicy)\b"
+       r"|\bSet-Cs\w+\b[^\n;|]*-Identity\s+['\"]?Global\b"
+       r"|\bGrant-Cs\w+\b[^\n;|]*\s-Global\b",
        "Changes a tenant-wide setting that affects every user.",
        "Record the current value with the matching Get- cmdlet so you can roll back."),
-    _r("M365-005", "high",
-       r"Get-\w+[^\n|]*-ResultSize\s+Unlimited[^\n]*\|\s*(ForEach-Object\s*\{[^}]*)?(Set|Remove|Disable|Revoke)-\w+",
-       "Bulk change: every object returned is modified with no filter.",
-       "Add -Filter or Where-Object, test on a few objects, and export a before-state."),
+    # M365-005 (unfiltered bulk changes) spans several lines, so it is handled
+    # by _find_bulk_changes() below instead of a single pattern.
     _r("M365-006", "medium",
        r"\b(Remove|Disable|Revoke)-\w+",
        "Removes, disables or revokes something.",
@@ -104,6 +104,10 @@ RULES: list[Rule] = [
        r"-Confirm:\s*\$false",
        "Turns off the confirmation prompt.",
        "Keep confirmations on while testing; only suppress them in reviewed automation."),
+    _r("M365-008", "medium",
+       r"\bAccountEnabled\b['\"]?\s*[:=]?\s*\$false",
+       "Blocks sign-in by disabling an account.",
+       "Check the target list, and exclude admin and break-glass accounts."),
 
     # --- Security problems --------------------------------------------------
     _r("SEC-001", "high",
@@ -155,6 +159,117 @@ RULES: list[Rule] = [
        "Connect-MgGraph has no -Scopes, so it uses whatever consent already exists.",
        "Ask for the least-privilege scopes the script needs."),
 ]
+
+# --- Bulk changes (M365-005) ------------------------------------------------
+
+# Cmdlets that return every object in the tenant when called without a target.
+_LISTS_EVERYTHING = re.compile(
+    r"\bGet-(CsOnlineUser|Team|TeamsApp|Mailbox|EXOMailbox|CASMailbox|MailUser|Recipient|UnifiedGroup|"
+    r"DistributionGroup|User|MgUser|MgGroup|MgTeam|MgDevice|MgApplication|MgServicePrincipal|SPOSite|PnPTenantSite)\b",
+    re.I,
+)
+_ALL_SWITCH = re.compile(r"\bGet-\w+\b[^\n|]*(-ResultSize\s+['\"]?Unlimited|\s-All\b(?!:\s*\$false))", re.I)
+_NARROWED = re.compile(
+    r"-(Filter|Search|Identity|UserId|GroupId|DeviceId|ApplicationId|ServicePrincipalId|TeamId|User|DisplayName|"
+    r"MailNickName|Anr|OrganizationalUnit|Top|First|ResultSize\s+\d+)\b|\b(Where-Object|Where)\b|\|\s*\?|"
+    r"\bSelect-Object\b[^|]*-(First|Last)\b",
+    re.I,
+)
+# Get-Mailbox jdoe / Get-Mailbox $user: a positional target, so not "everything".
+_POSITIONAL_TARGET = re.compile(r"\bGet-\w+\s+(?!-)['\"$\w]", re.I)
+_CHANGE = re.compile(
+    r"\b(Set|Remove|Disable|Enable|Revoke|Grant|Update|Add|New|Move)-"
+    r"(?!(Variable|Content|Location|Member|Object|Item\w*|TimeSpan|Type\w*|FormatData|StrictMode|Date|Guid|"
+    r"PSSession\w*|Clipboard|Alias|PSDebug|Acl|Event\w*|TemporaryFile|Module\w*|Host)\b)\w+",
+    re.I,
+)
+_ASSIGN = re.compile(r"^\s*\$(\w+)\s*=\s*(.+)$")
+_FOREACH = re.compile(r"\bforeach\s*\(\s*\$\w+\s+in\s+(.+?)\)\s*(\{.*)?$", re.I)
+_CONDITION = re.compile(r"\b(if|switch)\s*\(", re.I)
+_BULK_MESSAGE = "Bulk change: every object returned is modified with no filter."
+_BULK_ADVICE = "Add -Filter or Where-Object, test on a few objects, and export a before-state."
+
+
+def _returns_everything(source: str, everything: set[str]) -> bool:
+    """True if this expression yields every user, team, mailbox and so on."""
+    source = source.strip().strip("()@ ")
+    if _NARROWED.search(source):
+        return False
+    variable = re.match(r"^\$(\w+)$", source)
+    if variable:
+        return variable.group(1).lower() in everything
+    if _ALL_SWITCH.search(source):
+        return True
+    return bool(_LISTS_EVERYTHING.search(source)) and not _POSITIONAL_TARGET.search(source)
+
+
+def _block_from(lines: list[tuple[int, str]], index: int, start: int) -> list[tuple[int, str]]:
+    """Code from (index, start) up to the point where its braces balance."""
+    block, depth, opened = [], 0, False
+    for offset, (num, code) in enumerate(lines[index:]):
+        text = code[start:] if offset == 0 else code
+        block.append((num, text))
+        depth += text.count("{") - text.count("}")
+        opened = opened or "{" in text
+        if opened and depth <= 0:
+            break
+        # A pipeline without a block ends on its own line. A foreach may open
+        # its brace on the next line.
+        if not opened and (offset >= 1 or "|" in text):
+            break
+    return block
+
+
+def _find_bulk_changes(lines: list[tuple[int, str]]) -> list[Finding]:
+    """Find changes applied to every object: pipelines and foreach loops."""
+    findings: list[Finding] = []
+    seen: set[int] = set()
+    everything: set[str] = set()
+
+    def report_block(block: list[tuple[int, str]]) -> None:
+        text = "\n".join(code for _, code in block)
+        first_change = _CHANGE.search(text)
+        if not first_change or _NARROWED_PIPE.search(text[:first_change.start()]):
+            return
+        # A condition inside the loop may limit who is affected: still worth a
+        # look, but not certain to touch everyone.
+        severity = "medium" if _CONDITION.search(text[:first_change.start()]) else "high"
+        for num, code in block:
+            if _CHANGE.search(code) and num not in seen:
+                seen.add(num)
+                message = _BULK_MESSAGE if severity == "high" else (
+                    "Bulk change: loops over every object and changes the ones that match a condition.")
+                findings.append(Finding("M365-005", severity, num, code.strip(), message, _BULK_ADVICE))
+                return
+
+    for index, (_, code) in enumerate(lines):
+        loop = _FOREACH.search(code)
+        if loop:
+            if _returns_everything(loop.group(1), everything):
+                report_block(_block_from(lines, index, loop.end(1) + 1))
+            continue
+        assignment = _ASSIGN.match(code)
+        expression = assignment.group(2) if assignment else code
+        source, pipe, _rest = expression.partition("|")
+        if pipe and _returns_everything(source, everything):
+            report_block(_block_from(lines, index, code.index("|")))
+        if assignment:
+            name = assignment.group(1).lower()
+            if _returns_everything(source, everything) and not _NARROWED.search(expression):
+                everything.add(name)
+            else:
+                everything.discard(name)
+    return findings
+
+
+# Filters that sit between the source and the change in a pipeline.
+_NARROWED_PIPE = re.compile(
+    r"\b(Where-Object|Where)\b|\|\s*\?|\bSelect-Object\b[^|]*-(First|Last)\b", re.I)
+
+# Text shown on screen, such as Write-Host "Run Remove-Team next". Strings with
+# a $ are kept, because $(...) inside them really runs.
+_PRINTED_TEXT = re.compile(
+    r"(\bWrite-(?:Host|Output|Warning|Verbose|Information|Debug|Error)\s+)(\"[^\"$]*\"|'[^']*')", re.I)
 
 # Destructive cmdlets that support -WhatIf; missing it is worth a hint.
 _WHATIF_CANDIDATES = re.compile(
@@ -226,9 +341,11 @@ def scan(script: str) -> Report:
     """Scan a PowerShell script and return a Report."""
     report = Report()
     lines = _join_continuations(strip_comments(script))
+    lines = [(num, _PRINTED_TEXT.sub(r'\1""', code)) for num, code in lines]
     code_only = "\n".join(code for _, code in lines)
 
-    high_lines: set[int] = set()
+    report.findings.extend(_find_bulk_changes(lines))
+    high_lines: set[int] = {f.line for f in report.findings if f.severity == "high"}
     for rule in sorted(RULES, key=lambda r: -SEVERITY_ORDER[r.severity]):
         for num, code in lines:
             if not code.strip() or not rule.pattern.search(code):

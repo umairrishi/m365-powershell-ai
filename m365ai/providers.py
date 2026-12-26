@@ -23,7 +23,7 @@ class Provider:
         raise NotImplementedError
 
 
-def _post_json(url: str, headers: dict, payload: dict, timeout: int = 120) -> dict:
+def _post_json(url: str, headers: dict, payload: dict, timeout: int = 300) -> dict:
     data = json.dumps(payload).encode("utf-8")
     req = urllib.request.Request(url, data=data, method="POST")
     req.add_header("Content-Type", "application/json")
@@ -46,13 +46,22 @@ def _require(var: str) -> str:
     return value
 
 
+def _check_complete(cut_off: bool) -> None:
+    """Refuse a reply that hit the length limit: half a script is not safe to run."""
+    if cut_off:
+        raise ProviderError(
+            "The AI reply was cut off because it was too long, so nothing was saved. "
+            "Split the task into smaller steps and try again."
+        )
+
+
 class AnthropicProvider(Provider):
     name = "anthropic"
     url = "https://api.anthropic.com/v1/messages"
 
     def __init__(self, model: str | None = None):
         self.api_key = _require("ANTHROPIC_API_KEY")
-        self.model = model or os.environ.get("M365AI_MODEL") or "claude-sonnet-5-5"
+        self.model = model or os.environ.get("M365AI_MODEL") or "claude-sonnet-5-6"
 
     def complete(self, system: str, user: str) -> str:
         result = _post_json(
@@ -60,11 +69,12 @@ class AnthropicProvider(Provider):
             {"x-api-key": self.api_key, "anthropic-version": "2023-06-01"},
             {
                 "model": self.model,
-                "max_tokens": 4096,
+                "max_tokens": 8192,
                 "system": system,
                 "messages": [{"role": "user", "content": user}],
             },
         )
+        _check_complete(result.get("stop_reason") == "max_tokens")
         return "".join(block.get("text", "") for block in result.get("content", []))
 
 
@@ -88,7 +98,9 @@ class OpenAIProvider(Provider):
                 ],
             },
         )
-        return result["choices"][0]["message"]["content"]
+        choice = result["choices"][0]
+        _check_complete(choice.get("finish_reason") == "length")
+        return choice["message"]["content"]
 
 
 class AzureOpenAIProvider(Provider):
@@ -115,7 +127,9 @@ class AzureOpenAIProvider(Provider):
                 {"role": "user", "content": user},
             ]},
         )
-        return result["choices"][0]["message"]["content"]
+        choice = result["choices"][0]
+        _check_complete(choice.get("finish_reason") == "length")
+        return choice["message"]["content"]
 
 
 PROVIDERS = {
