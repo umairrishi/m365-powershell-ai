@@ -341,6 +341,7 @@ def scan(script: str) -> Report:
     """Scan a PowerShell script and return a Report."""
     report = Report()
     lines = _join_continuations(strip_comments(script))
+    original = dict(lines)
     lines = [(num, _PRINTED_TEXT.sub(r'\1""', code)) for num, code in lines]
     code_only = "\n".join(code for _, code in lines)
 
@@ -365,6 +366,10 @@ def scan(script: str) -> Report:
                 "Destructive cmdlet without -WhatIf.",
                 "Add -WhatIf for a dry run, then remove it once the output looks right.",
             ))
+
+    # Show the admin the full line as written, not the part that was scanned.
+    for finding in report.findings:
+        finding.code = original[finding.line].strip()
 
     report.findings.sort(key=lambda f: (-SEVERITY_ORDER[f.severity], f.line))
 
