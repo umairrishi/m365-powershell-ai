@@ -154,3 +154,8 @@ def test_named_policy_is_not_tenant_wide():
 def test_printed_text_is_not_scanned_but_subexpressions_are():
     assert scan('Write-Host "Do not run Remove-Team here"').findings == []
     assert "M365-001" in rule_ids('Write-Host "$(Remove-Team -GroupId $g)"')
+
+
+def test_finding_shows_the_full_line():
+    line = "Get-CsOnlineUser | Grant-CsTeamsMeetingPolicy -PolicyName X"
+    assert bulk(line)[0].code == line
