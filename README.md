@@ -2,7 +2,7 @@
 
 **An AI assistant for Microsoft 365 admins.** Describe a task in plain English and get a production-quality PowerShell script for Teams, Exchange Online, Entra ID or SharePoint. Every script goes through a built-in **safety scanner** before you run it.
 
-![tests](https://img.shields.io/badge/tests-62%20passing-brightgreen) ![python](https://img.shields.io/badge/python-3.9%2B-blue) ![dependencies](https://img.shields.io/badge/dependencies-none-lightgrey) ![license](https://img.shields.io/badge/license-MIT-green)
+![tests](https://img.shields.io/badge/tests-63%20passing-brightgreen) ![python](https://img.shields.io/badge/python-3.9%2B-blue) ![dependencies](https://img.shields.io/badge/dependencies-none-lightgrey) ![license](https://img.shields.io/badge/license-MIT-green)
 
 ```text
 $ m365ai generate "Find Teams users who are voice-enabled but have no phone number, export to CSV"
